@@ -9,13 +9,11 @@ import gc
 import math
 import time
 import shutil
-import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 import requests
 import joblib
 import numpy as np
-import pandas as pd
 from PIL import Image, ImageDraw
 from scipy.ndimage import binary_dilation, label, center_of_mass
 from huggingface_hub import hf_hub_download
@@ -104,44 +102,44 @@ class PhysicsInformedSolarForecasterV3(nn.Module):
             seg_logits,
         )
 
-MODEL_LOCK = threading.Lock()
 MODEL_STATE = {"loaded": False, "dash_v3": None, "v3_meta": None, "bank_tab": None, "bank_df": None}
 
 def get_models():
     if MODEL_STATE["loaded"]:
         return MODEL_STATE["dash_v3"], MODEL_STATE["v3_meta"], MODEL_STATE["bank_tab"], MODEL_STATE["bank_df"]
 
-    with MODEL_LOCK:
-        if MODEL_STATE["loaded"]:
-            return MODEL_STATE["dash_v3"], MODEL_STATE["v3_meta"], MODEL_STATE["bank_tab"], MODEL_STATE["bank_df"]
+    for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
+        if not os.path.exists(fname):
+            dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
+            shutil.copy(dl, fname)
 
-        for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
-            if not os.path.exists(fname):
-                dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
-                shutil.copy(dl, fname)
+    cached = joblib.load(CACHE_PATH)
+    bank_tab = np.ascontiguousarray(cached["tab"], dtype=np.float32)
+    df_sub = cached["df"]
+    bank_records = list(zip(
+        df_sub["ar_num"].tolist(),
+        df_sub["end"].astype(str).str[:10].tolist(),
+        df_sub["peak_flux"].astype(float).tolist(),
+    ))
+    del cached, df_sub
+    gc.collect()
 
-        cached = joblib.load(CACHE_PATH)
-        bank_tab = np.ascontiguousarray(cached["tab"], dtype=np.float32)
-        bank_df = cached["df"][["ar_num", "end", "peak_flux"]].copy()
-        del cached
-        gc.collect()
+    v3_meta = joblib.load(V3_META_PATH)
+    dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
+    state = torch.load(V3_WEIGHTS, map_location=device, weights_only=True)
+    dash_v3.load_state_dict(state)
+    del state
+    dash_v3.eval()
+    gc.collect()
 
-        v3_meta = joblib.load(V3_META_PATH)
-        dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
-        state = torch.load(V3_WEIGHTS, map_location=device, weights_only=True)
-        dash_v3.load_state_dict(state)
-        del state
-        dash_v3.eval()
-        gc.collect()
-
-        MODEL_STATE.update({
-            "loaded": True,
-            "dash_v3": dash_v3,
-            "v3_meta": v3_meta,
-            "bank_tab": bank_tab,
-            "bank_df": bank_df,
-        })
-        return dash_v3, v3_meta, bank_tab, bank_df
+    MODEL_STATE.update({
+        "loaded": True,
+        "dash_v3": dash_v3,
+        "v3_meta": v3_meta,
+        "bank_tab": bank_tab,
+        "bank_df": bank_records,
+    })
+    return dash_v3, v3_meta, bank_tab, bank_records
 
 SDO_MAG_URL = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMIB.jpg"
 SDO_EXTRA_URLS = {
@@ -273,7 +271,7 @@ def fetch_live_magnetogram_only():
             f_mag  = ex.submit(fetch_image_fast, SDO_MAG_URL, 12)
             f_cont = ex.submit(fetch_image_fast, SDO_EXTRA_URLS["continuum"], 12)
             f_reg  = ex.submit(fetch_json_fast, "https://services.swpc.noaa.gov/json/solar_regions.json", 10)
-            f_flr  = ex.submit(fetch_json_fast, "https://services.swpc.nasa.gov/json/goes/primary/xray-flares-7-day.json", 10)
+            f_flr  = ex.submit(fetch_json_fast, "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json", 10)
             mag_disk  = f_mag.result()
             cont_disk = f_cont.result()
             regions   = f_reg.result()
@@ -374,11 +372,12 @@ def predict_selected_ar(ar_label, force_nasa):
         sims = np.exp(-0.22 * tab_dist)
         top5_idxs = np.argsort(sims)[::-1][:5]
         best_sim = float(sims[top5_idxs[0]])
-        ds_ar_num = bank_df.iloc[top5_idxs[0]]["ar_num"]
+        ds_ar_num = bank_df[top5_idxs[0]][0]
 
         w5 = np.maximum(sims[top5_idxs], 1e-4) ** 4
         w5 /= np.sum(w5)
-        analog_log_f = float(np.sum(w5 * np.log10(np.maximum(bank_df.iloc[top5_idxs]["peak_flux"].values.astype(float), 1e-9))))
+        top5_fluxes = np.array([max(bank_df[i][2], 1e-9) for i in top5_idxs], dtype=np.float32)
+        analog_log_f = float(np.sum(w5 * np.log10(top5_fluxes)))
         log_f = 0.75 * float(flx_pred.item()) + 0.25 * analog_log_f
 
         build_pil, contour_pil, core_pil, cam_pil = build_v3_unet_panels(mag_256, signed, fault_160, buildup_160)
@@ -418,11 +417,10 @@ def predict_selected_ar(ar_label, force_nasa):
 
         summary_lines = ["### 3 Most Similar Past Sunspots in NASA History (What Happened Next)"]
         for rank, idx in enumerate(top5_idxs[:3], 1):
-            row = bank_df.iloc[idx]
+            ar_hist, end_hist, true_f = bank_df[idx]
             sim_pct = sims[idx] * 100
-            true_f = float(row["peak_flux"])
             summary_lines.append(
-                f"{rank}. **Sunspot AR {row['ar_num']}** (Observed `{str(row['end'])[:10]}`) — **{sim_pct:.0f}% match** → Produced a **`{to_goes(true_f)}`** flare within 24 hours"
+                f"{rank}. **Sunspot AR {ar_hist}** (Observed `{end_hist}`) — **{sim_pct:.0f}% match** → Produced a **`{to_goes(true_f)}`** flare within 24 hours"
             )
 
         if p_m_plus >= 0.32:
@@ -486,8 +484,6 @@ with gr.Blocks() as demo:
     )
 
 if __name__ == "__main__":
-    # Pre-warm models in background right after port opens so Step 3 is instant
-    threading.Thread(target=get_models, daemon=True).start()
     port = int(os.environ.get("PORT", 7860))
     demo.launch(
         server_name="0.0.0.0",
