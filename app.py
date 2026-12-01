@@ -1,4 +1,9 @@
 import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MALLOC_ARENA_MAX"] = "2"
+
 import io
 import gc
 import math
@@ -26,24 +31,10 @@ device = torch.device("cpu")
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SolarFlareDashboard/1.0"})
 
-REPO_ID = "Aryan-Batra/SolarFlare-Forecaster"
-
-# ==========================================
-# 1. DOWNLOAD & LOAD ONLY V3 + LIGHTWEIGHT ARCHIVE (LOW-RAM)
-# ==========================================
+REPO_ID      = "Aryan-Batra/SolarFlare-Forecaster"
 CACHE_PATH   = "pattern_bank_v3_cache.joblib"
 V3_WEIGHTS   = "physics_solar_forecaster_v3.pt"
 V3_META_PATH = "v3_calibration_meta.joblib"
-
-for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
-    if not os.path.exists(fname):
-        dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
-        shutil.copy(dl, fname)
-
-cached = joblib.load(CACHE_PATH)
-BANK_TAB, bank_df = cached["tab"].astype(np.float32), cached["df"]
-del cached
-gc.collect()
 
 class PhysicsInformedSolarForecasterV3(nn.Module):
     def __init__(self, num_tab_features=17):
@@ -112,15 +103,40 @@ class PhysicsInformedSolarForecasterV3(nn.Module):
             seg_logits,
         )
 
-v3_meta = joblib.load(V3_META_PATH)
-dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
-dash_v3.load_state_dict(torch.load(V3_WEIGHTS, map_location=device, weights_only=True))
-dash_v3.eval()
-gc.collect()
+MODEL_STATE = {"loaded": False, "dash_v3": None, "v3_meta": None, "bank_tab": None, "bank_df": None}
 
-# ==========================================
-# 2. INFERENCE & DASHBOARD LOGIC
-# ==========================================
+def get_models():
+    if MODEL_STATE["loaded"]:
+        return MODEL_STATE["dash_v3"], MODEL_STATE["v3_meta"], MODEL_STATE["bank_tab"], MODEL_STATE["bank_df"]
+
+    for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
+        if not os.path.exists(fname):
+            dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
+            shutil.copy(dl, fname)
+
+    cached = joblib.load(CACHE_PATH)
+    bank_tab = np.ascontiguousarray(cached["tab"], dtype=np.float32)
+    bank_df = cached["df"][["ar_num", "end", "peak_flux"]].copy()
+    del cached
+    gc.collect()
+
+    v3_meta = joblib.load(V3_META_PATH)
+    dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
+    state = torch.load(V3_WEIGHTS, map_location=device, weights_only=True)
+    dash_v3.load_state_dict(state)
+    del state
+    dash_v3.eval()
+    gc.collect()
+
+    MODEL_STATE.update({
+        "loaded": True,
+        "dash_v3": dash_v3,
+        "v3_meta": v3_meta,
+        "bank_tab": bank_tab,
+        "bank_df": bank_df,
+    })
+    return dash_v3, v3_meta, bank_tab, bank_df
+
 SDO_MAG_URL = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMIB.jpg"
 SDO_EXTRA_URLS = {
     "continuum": "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMIIF.jpg",
@@ -181,26 +197,22 @@ def build_v3_unet_panels(mag_256, signed, fault_160, buildup_160):
     fault_256 = np.asarray(Image.fromarray((fault_160 * 255).astype(np.uint8)).resize((256, 256), Image.BILINEAR), dtype=np.float32) / 255.0
     build_256 = np.asarray(Image.fromarray((buildup_160 * 255).astype(np.uint8)).resize((256, 256), Image.BILINEAR), dtype=np.float32) / 255.0
 
-    # Panel 1: Temporal Shear Buildup Heatmap
     b_u8 = (np.clip(build_256 / (np.percentile(build_256, 99) + 1e-6), 0, 1) * 255).astype(np.uint8)
     build_rgb = np.zeros((256, 256, 3), dtype=np.uint8)
     build_rgb[..., 0] = np.clip(b_u8 * 1.4, 0, 255)
     build_rgb[..., 1] = np.clip((b_u8.astype(int) - 80) * 1.6, 0, 255)
     build_rgb[..., 2] = np.clip(90 - np.abs(b_u8.astype(int) - 64), 0, 255)
 
-    # Panel 2: Predicted PIL Fault Mask + Red Contour Overlay
     base_rgb = np.stack([mag_256.astype(np.uint8)] * 3, axis=-1).copy()
     mask_bin = fault_256 > 0.45
     edge = binary_dilation(mask_bin, iterations=2) & (~mask_bin)
     base_rgb[mask_bin] = (0.65 * base_rgb[mask_bin] + 0.35 * np.array([250, 204, 21])).astype(np.uint8)
     base_rgb[edge] = [239, 68, 68]
 
-    # Panel 3: High-Flux Core (>90%)
     abs_m = np.abs(signed)
     core_rgb = np.stack([(mag_256 * 0.45).astype(np.uint8)] * 3, axis=-1)
     core_rgb[abs_m >= np.percentile(abs_m, 90)] = [249, 115, 22]
 
-    # Panel 4: V3 Combined Instability Hotspot Map
     heat_u8 = (np.clip(0.5 * fault_256 + 0.5 * (b_u8 / 255.0), 0, 1) * 255).astype(np.uint8)
     heat_rgb = np.zeros((256, 256, 3), dtype=np.uint8)
     heat_rgb[..., 0] = np.clip(heat_u8 * 1.5, 0, 255)
@@ -283,10 +295,12 @@ def predict_selected_ar(ar_label, force_nasa):
     try:
         if not ar_label or ar_label not in LIVE_CACHE.get("ars", {}):
             return "Please click **Step 1: Load Live NASA Sun Map** first.", "", None, None, None, None, None, None
+
+        dash_v3, v3_meta, bank_tab, bank_df = get_models()
+
         r = LIVE_CACHE["ars"][ar_label]
         ar_id = r["region"]
         lat, lon = float(r.get("latitude", 0)), float(r.get("longitude", 0))
-        mag_class = r.get("mag_class") or "Simple"
 
         scale = {"A": 1e-8, "B": 1e-7, "C": 1e-6, "M": 1e-5, "X": 1e-4}
         c_cnt, m_cnt, max_flux = 0, 0, 1e-8
@@ -312,7 +326,6 @@ def predict_selected_ar(ar_label, force_nasa):
         tot_flux, net_flux = float(np.sum(abs_mag)), float(np.sum(signed))
         r_val, pil_area = float(np.sum(abs_mag[pil_zone])), float(np.sum(pil_zone))
 
-        # 4 Topological features for V3
         strong_core = abs_mag > np.percentile(abs_mag, 92)
         labeled_pil, pil_frag_count = label(pil_zone)
         max_pil_len = float(np.max(np.bincount(labeled_pil.ravel())[1:])) if pil_frag_count > 0 else 0.0
@@ -350,8 +363,7 @@ def predict_selected_ar(ar_label, force_nasa):
             fault_160   = torch.sigmoid(msk_pred)[0, 0].cpu().numpy()
             buildup_160 = torch.sigmoid(msk_pred)[0, 1].cpu().numpy()
 
-        # Tabular physics similarity against historical archive
-        tab_dist = np.linalg.norm(BANK_TAB - tab_17_scaled[0, :13][None, :], axis=1)
+        tab_dist = np.linalg.norm(bank_tab - tab_17_scaled[0, :13][None, :], axis=1)
         sims = np.exp(-0.22 * tab_dist)
         top5_idxs = np.argsort(sims)[::-1][:5]
         best_sim = float(sims[top5_idxs[0]])
@@ -419,6 +431,7 @@ def predict_selected_ar(ar_label, force_nasa):
             status = "QUIET SUN — Minimal Flare Risk"
             earth_impact = "Very quiet magnetic conditions; zero space weather impact expected."
 
+        gc.collect()
         report = "\n".join([
             f"## Sunspot Region AR {ar_id} ({LIVE_CACHE['date']} UTC)",
             f"### {status}",
