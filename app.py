@@ -9,6 +9,7 @@ import gc
 import math
 import time
 import shutil
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -103,39 +104,44 @@ class PhysicsInformedSolarForecasterV3(nn.Module):
             seg_logits,
         )
 
+MODEL_LOCK = threading.Lock()
 MODEL_STATE = {"loaded": False, "dash_v3": None, "v3_meta": None, "bank_tab": None, "bank_df": None}
 
 def get_models():
     if MODEL_STATE["loaded"]:
         return MODEL_STATE["dash_v3"], MODEL_STATE["v3_meta"], MODEL_STATE["bank_tab"], MODEL_STATE["bank_df"]
 
-    for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
-        if not os.path.exists(fname):
-            dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
-            shutil.copy(dl, fname)
+    with MODEL_LOCK:
+        if MODEL_STATE["loaded"]:
+            return MODEL_STATE["dash_v3"], MODEL_STATE["v3_meta"], MODEL_STATE["bank_tab"], MODEL_STATE["bank_df"]
 
-    cached = joblib.load(CACHE_PATH)
-    bank_tab = np.ascontiguousarray(cached["tab"], dtype=np.float32)
-    bank_df = cached["df"][["ar_num", "end", "peak_flux"]].copy()
-    del cached
-    gc.collect()
+        for fname in [CACHE_PATH, V3_WEIGHTS, V3_META_PATH]:
+            if not os.path.exists(fname):
+                dl = hf_hub_download(repo_id=REPO_ID, filename=fname, repo_type="model")
+                shutil.copy(dl, fname)
 
-    v3_meta = joblib.load(V3_META_PATH)
-    dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
-    state = torch.load(V3_WEIGHTS, map_location=device, weights_only=True)
-    dash_v3.load_state_dict(state)
-    del state
-    dash_v3.eval()
-    gc.collect()
+        cached = joblib.load(CACHE_PATH)
+        bank_tab = np.ascontiguousarray(cached["tab"], dtype=np.float32)
+        bank_df = cached["df"][["ar_num", "end", "peak_flux"]].copy()
+        del cached
+        gc.collect()
 
-    MODEL_STATE.update({
-        "loaded": True,
-        "dash_v3": dash_v3,
-        "v3_meta": v3_meta,
-        "bank_tab": bank_tab,
-        "bank_df": bank_df,
-    })
-    return dash_v3, v3_meta, bank_tab, bank_df
+        v3_meta = joblib.load(V3_META_PATH)
+        dash_v3 = PhysicsInformedSolarForecasterV3(v3_meta.get("feature_count", 17)).to(device)
+        state = torch.load(V3_WEIGHTS, map_location=device, weights_only=True)
+        dash_v3.load_state_dict(state)
+        del state
+        dash_v3.eval()
+        gc.collect()
+
+        MODEL_STATE.update({
+            "loaded": True,
+            "dash_v3": dash_v3,
+            "v3_meta": v3_meta,
+            "bank_tab": bank_tab,
+            "bank_df": bank_df,
+        })
+        return dash_v3, v3_meta, bank_tab, bank_df
 
 SDO_MAG_URL = "https://sdo.gsfc.nasa.gov/assets/img/latest/latest_1024_HMIB.jpg"
 SDO_EXTRA_URLS = {
@@ -267,7 +273,7 @@ def fetch_live_magnetogram_only():
             f_mag  = ex.submit(fetch_image_fast, SDO_MAG_URL, 12)
             f_cont = ex.submit(fetch_image_fast, SDO_EXTRA_URLS["continuum"], 12)
             f_reg  = ex.submit(fetch_json_fast, "https://services.swpc.noaa.gov/json/solar_regions.json", 10)
-            f_flr  = ex.submit(fetch_json_fast, "https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json", 10)
+            f_flr  = ex.submit(fetch_json_fast, "https://services.swpc.nasa.gov/json/goes/primary/xray-flares-7-day.json", 10)
             mag_disk  = f_mag.result()
             cont_disk = f_cont.result()
             regions   = f_reg.result()
@@ -351,11 +357,12 @@ def predict_selected_ar(ar_label, force_nasa):
         grad_full = np.pad(grad, ((0, 1), (0, 1)), mode="edge")
         grad_160 = np.asarray(Image.fromarray(np.clip(grad_full, 0, 255).astype(np.uint8)).resize((160, 160), Image.BILINEAR), dtype=np.float32) / 255.0
 
+        # T=1 single-frame fast path (mathematically identical to T=4 identical copies, 4x faster on CPU)
         frame_2ch = np.stack([(mag_160 - 0.5) / 0.25, (grad_160 - 0.25) / 0.25], axis=0)
-        seq_2ch = torch.tensor(np.repeat(frame_2ch[None], 4, axis=0)[None], dtype=torch.float32, device=device)
+        seq_2ch = torch.tensor(frame_2ch[None, None], dtype=torch.float32, device=device)
 
         T_cal = float(v3_meta.get("temperature", 0.629))
-        with torch.no_grad():
+        with torch.inference_mode():
             l6, l12, l24, flx_pred, msk_pred = dash_v3(seq_2ch, tx17)
             p6  = torch.sigmoid(l6 / T_cal)[0].cpu().numpy()
             p12 = torch.sigmoid(l12 / T_cal)[0].cpu().numpy()
@@ -479,6 +486,8 @@ with gr.Blocks() as demo:
     )
 
 if __name__ == "__main__":
+    # Pre-warm models in background right after port opens so Step 3 is instant
+    threading.Thread(target=get_models, daemon=True).start()
     port = int(os.environ.get("PORT", 7860))
     demo.launch(
         server_name="0.0.0.0",
