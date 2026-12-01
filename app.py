@@ -130,6 +130,9 @@ def get_models():
     dash_v3.load_state_dict(state)
     del state
     dash_v3.eval()
+
+    # Quantize Linear layers to int8 for faster CPU execution & lower RAM
+    dash_v3 = torch.quantization.quantize_dynamic(dash_v3, {nn.Linear}, dtype=torch.qint8)
     gc.collect()
 
     MODEL_STATE.update({
@@ -162,8 +165,8 @@ def fetch_json_fast(url, timeout=10):
     r.raise_for_status()
     return r.json()
 
-def preserve_mag_scale(pil_img, size=(256, 256)):
-    arr = np.asarray(pil_img.convert("L").resize(size), dtype=np.float32)
+def preserve_mag_scale(pil_img, size=(160, 160)):
+    arr = np.asarray(pil_img.convert("L").resize(size, Image.BILINEAR), dtype=np.float32)
     return np.clip(arr - np.median(arr) + 127.5, 0.0, 255.0)
 
 def to_goes(f):
@@ -174,14 +177,14 @@ def to_goes(f):
     return f"A{max(1.0, f/1e-8):.1f}"
 
 def stamp_and_save_jpg(pil_img, name, badge_text, is_nasa=True):
-    img = pil_img.convert("RGB").resize((256, 256))
+    img = pil_img.convert("RGB").resize((224, 224), Image.BILINEAR)
     draw = ImageDraw.Draw(img)
     bg_color  = (6, 95, 70) if is_nasa else (30, 58, 138)
     txt_color = (167, 243, 208) if is_nasa else (191, 219, 254)
-    draw.rectangle([0, 232, 256, 256], fill=bg_color)
-    draw.text((8, 238), badge_text, fill=txt_color)
+    draw.rectangle([0, 200, 224, 224], fill=bg_color)
+    draw.text((6, 206), badge_text, fill=txt_color)
     path = os.path.join(TMP_DIR, f"{name}_{int(time.time()*1000)}.jpg")
-    img.save(path, format="JPEG", quality=88)
+    img.save(path, format="JPEG", quality=85)
     return path
 
 def crop_ar(disk_img, lat_deg, lon_deg, box_size=140):
@@ -195,34 +198,31 @@ def crop_ar(disk_img, lat_deg, lon_deg, box_size=140):
     half = box_size // 2
     x1 = max(0, min(W - box_size, px - half))
     y1 = max(0, min(H - box_size, py - half))
-    return disk_img.crop((x1, y1, x1 + box_size, y1 + box_size)).resize((256, 256))
+    return disk_img.crop((x1, y1, x1 + box_size, y1 + box_size))
 
-def build_v3_unet_panels(mag_256, signed, fault_160, buildup_160):
-    fault_256 = np.asarray(Image.fromarray((fault_160 * 255).astype(np.uint8)).resize((256, 256), Image.BILINEAR), dtype=np.float32) / 255.0
-    build_256 = np.asarray(Image.fromarray((buildup_160 * 255).astype(np.uint8)).resize((256, 256), Image.BILINEAR), dtype=np.float32) / 255.0
-
-    b_u8 = (np.clip(build_256 / (np.percentile(build_256, 99) + 1e-6), 0, 1) * 255).astype(np.uint8)
-    build_rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+def build_v3_unet_panels_160(mag_160_u8, signed_160, fault_160, buildup_160):
+    b_u8 = (np.clip(buildup_160 / (np.percentile(buildup_160, 99) + 1e-6), 0, 1) * 255).astype(np.uint8)
+    build_rgb = np.zeros((160, 160, 3), dtype=np.uint8)
     build_rgb[..., 0] = np.clip(b_u8 * 1.4, 0, 255)
-    build_rgb[..., 1] = np.clip((b_u8.astype(int) - 80) * 1.6, 0, 255)
-    build_rgb[..., 2] = np.clip(90 - np.abs(b_u8.astype(int) - 64), 0, 255)
+    build_rgb[..., 1] = np.clip((b_u8.astype(np.int16) - 80) * 1.6, 0, 255)
+    build_rgb[..., 2] = np.clip(90 - np.abs(b_u8.astype(np.int16) - 64), 0, 255)
 
-    base_rgb = np.stack([mag_256.astype(np.uint8)] * 3, axis=-1).copy()
-    mask_bin = fault_256 > 0.45
-    edge = binary_dilation(mask_bin, iterations=2) & (~mask_bin)
+    base_rgb = np.stack([mag_160_u8] * 3, axis=-1).copy()
+    mask_bin = fault_160 > 0.45
+    edge = binary_dilation(mask_bin, iterations=1) & (~mask_bin)
     base_rgb[mask_bin] = (0.65 * base_rgb[mask_bin] + 0.35 * np.array([250, 204, 21])).astype(np.uint8)
     base_rgb[edge] = [239, 68, 68]
 
-    abs_m = np.abs(signed)
-    core_rgb = np.stack([(mag_256 * 0.45).astype(np.uint8)] * 3, axis=-1)
+    abs_m = np.abs(signed_160)
+    core_rgb = np.stack([(mag_160_u8 * 0.45).astype(np.uint8)] * 3, axis=-1)
     core_rgb[abs_m >= np.percentile(abs_m, 90)] = [249, 115, 22]
 
-    heat_u8 = (np.clip(0.5 * fault_256 + 0.5 * (b_u8 / 255.0), 0, 1) * 255).astype(np.uint8)
-    heat_rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+    heat_u8 = (np.clip(0.5 * fault_160 + 0.5 * (b_u8 / 255.0), 0, 1) * 255).astype(np.uint8)
+    heat_rgb = np.zeros((160, 160, 3), dtype=np.uint8)
     heat_rgb[..., 0] = np.clip(heat_u8 * 1.5, 0, 255)
-    heat_rgb[..., 1] = np.clip(255 - np.abs(heat_u8.astype(int) - 128) * 2, 0, 255)
+    heat_rgb[..., 1] = np.clip(255 - np.abs(heat_u8.astype(np.int16) - 128) * 2, 0, 255)
     heat_rgb[..., 2] = np.clip(255 - heat_u8 * 1.5, 0, 255)
-    mag_rgb = np.stack([mag_256.astype(np.uint8)] * 3, axis=-1)
+    mag_rgb = np.stack([mag_160_u8] * 3, axis=-1)
     cam_pil = Image.fromarray((0.55 * mag_rgb + 0.45 * heat_rgb).astype(np.uint8))
 
     return Image.fromarray(build_rgb), Image.fromarray(base_rgb), Image.fromarray(core_rgb), cam_pil
@@ -288,7 +288,7 @@ def fetch_live_magnetogram_only():
         for r in todays_ars
     }
     choices = list(LIVE_CACHE["ars"].keys())
-    disk_path = stamp_and_save_jpg(mag_disk.resize((380, 380)), "live_full_disk", f"LIVE NASA SUN MAP ({latest_date})", is_nasa=True)
+    disk_path = stamp_and_save_jpg(mag_disk.resize((320, 320)), "live_full_disk", f"LIVE NASA SUN MAP ({latest_date})", is_nasa=True)
     return (
         gr.update(choices=choices, value=choices[0] if choices else None),
         disk_path,
@@ -320,26 +320,31 @@ def predict_selected_ar(ar_label, force_nasa):
                     pass
 
         mag_pil = crop_ar(LIVE_CACHE["mag_disk"], lat, lon)
-        mag_256 = preserve_mag_scale(mag_pil, size=(256, 256))
-        signed  = mag_256 - 127.5
+        # Run all physics & morphology natively at 160x160 (2.56x faster on CPU)
+        mag_160_f = preserve_mag_scale(mag_pil, size=(160, 160))
+        mag_160_u8 = mag_160_f.astype(np.uint8)
+        signed  = mag_160_f - 127.5
         abs_mag = np.abs(signed)
         pos_mask, neg_mask = signed > 35.0, signed < -35.0
-        pil_zone = binary_dilation(pos_mask, iterations=3) & binary_dilation(neg_mask, iterations=3)
+        pil_zone = binary_dilation(pos_mask, iterations=2) & binary_dilation(neg_mask, iterations=2)
         gx, gy = np.abs(np.diff(signed, axis=1)), np.abs(np.diff(signed, axis=0))
         grad = np.sqrt(gx[:-1, :]**2 + gy[:, :-1]**2)
-        tot_flux, net_flux = float(np.sum(abs_mag)), float(np.sum(signed))
-        r_val, pil_area = float(np.sum(abs_mag[pil_zone])), float(np.sum(pil_zone))
+
+        # Scale area/flux sums by (256/160)^2 = 2.56 to match scaler calibration
+        area_scale = 2.56
+        tot_flux, net_flux = float(np.sum(abs_mag)) * area_scale, float(np.sum(signed)) * area_scale
+        r_val, pil_area = float(np.sum(abs_mag[pil_zone])) * area_scale, float(np.sum(pil_zone)) * area_scale
 
         strong_core = abs_mag > np.percentile(abs_mag, 92)
         labeled_pil, pil_frag_count = label(pil_zone)
-        max_pil_len = float(np.max(np.bincount(labeled_pil.ravel())[1:])) if pil_frag_count > 0 else 0.0
+        max_pil_len = float(np.max(np.bincount(labeled_pil.ravel())[1:])) * area_scale if pil_frag_count > 0 else 0.0
         if np.any(pos_mask) and np.any(neg_mask):
             py, px = center_of_mass(pos_mask)
             ny, nx = center_of_mass(neg_mask)
-            dipole_sep = float(np.hypot(py - ny, px - nx))
+            dipole_sep = float(np.hypot(py - ny, px - nx)) * 1.6
         else:
             dipole_sep = 0.0
-        flux_compactness = float(np.sum(abs_mag[strong_core])) / (tot_flux + 1e-6)
+        flux_compactness = float(np.sum(abs_mag[strong_core]) * area_scale) / (tot_flux + 1e-6)
 
         raw_tab_17 = np.array([[
             tot_flux, abs(net_flux)/(tot_flux + 1e-6), float(np.max(abs_mag)), float(np.percentile(abs_mag, 95)),
@@ -351,12 +356,8 @@ def predict_selected_ar(ar_label, force_nasa):
         tab_17_scaled = v3_meta["scaler_v3"].transform(raw_tab_17)
         tx17 = torch.tensor(tab_17_scaled, dtype=torch.float32, device=device)
 
-        mag_160 = preserve_mag_scale(mag_pil, size=(160, 160)) / 255.0
-        grad_full = np.pad(grad, ((0, 1), (0, 1)), mode="edge")
-        grad_160 = np.asarray(Image.fromarray(np.clip(grad_full, 0, 255).astype(np.uint8)).resize((160, 160), Image.BILINEAR), dtype=np.float32) / 255.0
-
-        # T=1 single-frame fast path (mathematically identical to T=4 identical copies, 4x faster on CPU)
-        frame_2ch = np.stack([(mag_160 - 0.5) / 0.25, (grad_160 - 0.25) / 0.25], axis=0)
+        grad_160 = np.pad(grad, ((0, 1), (0, 1)), mode="edge") / 255.0
+        frame_2ch = np.stack([(mag_160_f / 255.0 - 0.5) / 0.25, (grad_160 - 0.25) / 0.25], axis=0)
         seq_2ch = torch.tensor(frame_2ch[None, None], dtype=torch.float32, device=device)
 
         T_cal = float(v3_meta.get("temperature", 0.629))
@@ -380,10 +381,10 @@ def predict_selected_ar(ar_label, force_nasa):
         analog_log_f = float(np.sum(w5 * np.log10(top5_fluxes)))
         log_f = 0.75 * float(flx_pred.item()) + 0.25 * analog_log_f
 
-        build_pil, contour_pil, core_pil, cam_pil = build_v3_unet_panels(mag_256, signed, fault_160, buildup_160)
+        build_pil, contour_pil, core_pil, cam_pil = build_v3_unet_panels_160(mag_160_u8, signed, fault_160, buildup_160)
         cont_pil = crop_ar(LIVE_CACHE["cont_disk"], lat, lon)
 
-        mag_path  = stamp_and_save_jpg(Image.fromarray(mag_256.astype(np.uint8)), f"mag_{ar_id}", "LIVE NASA: Magnetic Field", is_nasa=True)
+        mag_path  = stamp_and_save_jpg(Image.fromarray(mag_160_u8), f"mag_{ar_id}", "LIVE NASA: Magnetic Field", is_nasa=True)
         cont_path = stamp_and_save_jpg(cont_pil, f"cont_{ar_id}", "LIVE NASA: Visible Sunspots", is_nasa=True)
         cam_path  = stamp_and_save_jpg(cam_pil,  f"cam_{ar_id}",  "V3 AI INSTABILITY HOTSPOT MAP", is_nasa=False)
 
